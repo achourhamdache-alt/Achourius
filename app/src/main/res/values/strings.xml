@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">Achourius Downloader</string>
+    <string name="playback_notification_channel_name">Lecture multimédia</string>
+    <string name="playback_notification_channel_desc">Contrôles de lecture vidéo et audio en arrière-plan</string>
+    <string name="playback_action_stop">Arrêter</string>
+    <string name="playback_action_play">Lire</string>
+    <string name="playback_action_pause">Pause</string>
+</resources>

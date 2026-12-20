@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <include domain="database" path="achourius_downloader.db" />
+    <include domain="file" path="datastore/" />
+    <include domain="file" path="achourius_vault/" />
+    <include domain="sharedpref" path="achourius_vault_meta.xml" />
+</full-backup-content>

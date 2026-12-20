@@ -1,0 +1,6 @@
+{
+  "name": "Achourius Downloader",
+  "description": "Extracteur et gestionnaire multimédia Android avec historique protégé, navigateur intégré et sauvegarde locale.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
