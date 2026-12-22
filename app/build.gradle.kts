@@ -25,6 +25,23 @@ android {
     versionCode = ciVersionCode ?: 1
     versionName = ciVersionName ?: "1.0.0"
 
+    val otaPubKey =
+      (project.findProperty("achouriusOtaPublicKey") as? String)?.trim()
+        ?: System.getenv("OTA_MANIFEST_PUBLIC_KEY")?.trim()
+        ?: ""
+    val expectedReleaseCertSha =
+      (project.findProperty("achouriusExpectedReleaseCertSha256") as? String)
+        ?.trim()
+        ?.replace(":", "")
+        ?.lowercase()
+        ?: System.getenv("EXPECTED_RELEASE_CERT_SHA256")
+          ?.trim()
+          ?.replace(":", "")
+          ?.lowercase()
+        ?: ""
+    buildConfigField("String", "OTA_MANIFEST_PUBLIC_KEY", "\"$otaPubKey\"")
+    buildConfigField("String", "EXPECTED_RELEASE_CERT_SHA256", "\"$expectedReleaseCertSha\"")
+
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
@@ -135,6 +152,7 @@ dependencies {
   implementation(libs.logging.interceptor)
   implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
+  implementation(libs.tink.android)
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)

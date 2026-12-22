@@ -1,6 +1,7 @@
 package com.example.data.update
 
 import android.util.Base64
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
@@ -12,6 +13,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -52,10 +54,13 @@ class GitHubActionsUpdateClient(
   private val httpClient: OkHttpClient =
     OkHttpClient.Builder()
       .retryOnConnectionFailure(true)
+      .followRedirects(true)
+      .followSslRedirects(false)
       .build(),
   private val apiBaseUrl: String = DEFAULT_GITHUB_API_BASE_URL,
   private val pollIntervalMs: Long = 5_000L,
   private val maxBuildWaitMs: Long = 18L * 60_000L,
+  private val extraAllowedDownloadHosts: Set<String> = emptySet(),
 ) {
   companion object {
     const val DEFAULT_GITHUB_API_BASE_URL = "https://api.github.com"
@@ -63,6 +68,8 @@ class GitHubActionsUpdateClient(
     private const val API_VERSION = "2022-11-28"
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     private const val MAX_APK_SIZE_BYTES = 250L * 1024L * 1024L
+    private const val MAX_ARTIFACT_ZIP_BYTES = 300L * 1024L * 1024L
+    private const val MAX_SHA256_ENTRY_BYTES = 4 * 1024
   }
 
   private val baseUrlNormalized = apiBaseUrl.trimEnd('/')
@@ -321,7 +328,7 @@ class GitHubActionsUpdateClient(
             }
             entryName.endsWith("apk-sha256.txt", ignoreCase = true) ||
               entryName.endsWith(".sha256", ignoreCase = true) -> {
-              val rawDigest = zis.readBytes().toString(Charsets.UTF_8)
+              val rawDigest = readEntryBoundedUtf8(zis, MAX_SHA256_ENTRY_BYTES)
               val hexMatch = Regex("[a-fA-F0-9]{64}").find(rawDigest)?.value
               if (!hexMatch.isNullOrBlank()) {
                 expectedSha256 = hexMatch.lowercase(Locale.ROOT)
@@ -497,18 +504,43 @@ class GitHubActionsUpdateClient(
     }.getOrDefault(0L)
   }
 
+  private fun readEntryBoundedUtf8(zis: ZipInputStream, maxBytes: Int): String {
+    val out = ByteArrayOutputStream()
+    val buf = ByteArray(1024)
+    while (true) {
+      val read = zis.read(buf)
+      if (read == -1) break
+      if (out.size() + read > maxBytes) {
+        throw IOException("Fichier .sha256 de l'artefact trop volumineux (> $maxBytes octets).")
+      }
+      out.write(buf, 0, read)
+    }
+    return out.toString(Charsets.UTF_8.name())
+  }
+
   private fun downloadBinaryFile(url: String, token: String, destination: File) {
-    val request =
+    val isTrustedApi = GitHubOtaReleaseClient.isTrustedGitHubApiUrl(url, baseUrlNormalized)
+    val isAllowedHost =
+      isTrustedApi || GitHubOtaReleaseClient.isAllowedDownloadUrl(url, extraAllowedDownloadHosts)
+    if (!isAllowedHost) {
+      throw SecurityException(
+        "Téléchargement d'artefact refusé : hôte non autorisé ou connexion non HTTPS."
+      )
+    }
+
+    val builder =
       Request.Builder()
         .url(url)
-        .header("Authorization", "Bearer $token")
         .header("Accept", ACCEPT_GITHUB_JSON)
         .header("X-GitHub-Api-Version", API_VERSION)
         .header("User-Agent", "AchouriusDownloader-Android")
         .get()
-        .build()
+    // Strictly attach GitHub PAT only to the trusted GitHub API host
+    if (isTrustedApi && token.isNotBlank()) {
+      builder.header("Authorization", "Bearer $token")
+    }
 
-    httpClient.newCall(request).execute().use { response ->
+    httpClient.newCall(builder.build()).execute().use { response ->
       if (!response.isSuccessful) {
         val errorBody = response.body?.string().orEmpty()
         throw mapGitHubError(response.code, errorBody)
@@ -516,8 +548,34 @@ class GitHubActionsUpdateClient(
       val body =
         response.body
           ?: throw IOException("Réponse vide lors du téléchargement de l'artefact APK.")
-      body.byteStream().use { input ->
-        destination.outputStream().use { output -> input.copyTo(output) }
+      val declaredLength = body.contentLength()
+      if (declaredLength > MAX_ARTIFACT_ZIP_BYTES) {
+        throw IOException("Artefact ZIP trop volumineux (> 300 Mo).")
+      }
+      var written = 0L
+      val buffer = ByteArray(16 * 1024)
+      try {
+        body.byteStream().use { input ->
+          destination.outputStream().use { output ->
+            while (true) {
+              val read = input.read(buffer)
+              if (read == -1) break
+              written += read
+              if (written > MAX_ARTIFACT_ZIP_BYTES) {
+                throw IOException("Artefact ZIP trop volumineux (> 300 Mo).")
+              }
+              output.write(buffer, 0, read)
+            }
+          }
+        }
+        if (declaredLength > 0L && written != declaredLength) {
+          throw IOException(
+            "Téléchargement de l'artefact incomplet ($written / $declaredLength octets reçus)."
+          )
+        }
+      } catch (e: Exception) {
+        runCatching { destination.delete() }
+        throw e
       }
     }
   }
@@ -556,13 +614,18 @@ class GitHubActionsUpdateClient(
     }
   }
 
-  private fun baseRequestBuilder(url: String, token: String): Request.Builder =
-    Request.Builder()
+  private fun baseRequestBuilder(url: String, token: String): Request.Builder {
+    val parsed = url.toHttpUrlOrNull()
+    if (parsed == null || !GitHubOtaReleaseClient.isTrustedGitHubApiUrl(url, baseUrlNormalized)) {
+      throw SecurityException("Requête GitHub refusée : hôte API non fiable.")
+    }
+    return Request.Builder()
       .url(url)
       .header("Authorization", "Bearer $token")
       .header("Accept", ACCEPT_GITHUB_JSON)
       .header("X-GitHub-Api-Version", API_VERSION)
       .header("User-Agent", "AchouriusDownloader-Android")
+  }
 
   private fun executeForJson(request: Request): JSONObject {
     try {

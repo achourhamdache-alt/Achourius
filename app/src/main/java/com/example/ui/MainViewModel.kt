@@ -1353,7 +1353,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun saveRemoteBuildConfig(config: RemoteBuildConfig, newTokenOrNull: String?) {
-    remoteUpdateOrchestrator.saveConfig(config, newTokenOrNull)
+    val tokenSaved = remoteUpdateOrchestrator.saveConfig(config, newTokenOrNull)
     val saved = remoteUpdateOrchestrator.loadConfig()
     _uiState.update {
       it.copy(
@@ -1362,7 +1362,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         remoteTokenHint = remoteUpdateOrchestrator.maskedTokenHint(),
       )
     }
-    postMessage("Configuration GitHub Actions enregistrée (jeton chiffré).")
+    if (tokenSaved) {
+      postMessage("Configuration GitHub Actions enregistrée (jeton chiffré via AndroidKeyStore).")
+    } else {
+      postMessage("Impossible de chiffrer le jeton via AndroidKeyStore : aucun jeton enregistré en clair.")
+    }
   }
 
   fun clearRemoteGitHubToken() {
@@ -1378,8 +1382,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun testRemoteGitHubConnection(draftConfig: RemoteBuildConfig, draftToken: String?) {
-    remoteUpdateOrchestrator.saveConfig(draftConfig, draftToken)
+    val tokenSaved = remoteUpdateOrchestrator.saveConfig(draftConfig, draftToken)
     val cleanConfig = remoteUpdateOrchestrator.loadConfig()
+    if (!tokenSaved) {
+      val msg = "Chiffrement AndroidKeyStore indisponible : jeton refusé (aucun stockage en clair)."
+      _uiState.update {
+        it.copy(
+          remoteBuildConfig = cleanConfig,
+          hasRemoteGitHubToken = remoteUpdateOrchestrator.hasToken(),
+          remoteTokenHint = remoteUpdateOrchestrator.maskedTokenHint(),
+          isTestingRemoteConnection = false,
+          remoteConnectionStatus = msg,
+        )
+      }
+      postMessage(msg)
+      return
+    }
     _uiState.update {
       it.copy(
         remoteBuildConfig = cleanConfig,
@@ -1428,7 +1446,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
   fun startRemoteBuildAndVerify(draftConfig: RemoteBuildConfig, draftToken: String?) {
     if (_uiState.value.remoteUpdateState.stage.isBusy) return
-    remoteUpdateOrchestrator.saveConfig(draftConfig, draftToken)
+    val tokenSaved = remoteUpdateOrchestrator.saveConfig(draftConfig, draftToken)
     val cleanConfig = remoteUpdateOrchestrator.loadConfig()
     _uiState.update {
       it.copy(
@@ -1436,6 +1454,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         hasRemoteGitHubToken = remoteUpdateOrchestrator.hasToken(),
         remoteTokenHint = remoteUpdateOrchestrator.maskedTokenHint(),
       )
+    }
+    if (!tokenSaved) {
+      postMessage("Chiffrement AndroidKeyStore indisponible : impossible de sauvegarder le jeton GitHub en sécurité.")
+      return
     }
     activeRemoteBuildJob =
       viewModelScope.launch {
@@ -1467,9 +1489,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun installVerifiedRemoteApk(context: Context) {
-    val path = _uiState.value.remoteUpdateState.verifiedApkPath
-    val allowed = _uiState.value.remoteUpdateState.verificationReport?.allowed == true
-    launchVerifiedApkInstaller(context, path, allowed)
+    val state = _uiState.value.remoteUpdateState
+    val report = state.verificationReport
+    launchVerifiedApkInstaller(
+      context = context,
+      path = state.verifiedApkPath,
+      allowed = report?.allowed == true,
+      expectedFileSha256 = report?.candidateFileSha256,
+      expectedCertSha256 = report?.candidateCertSha256,
+    )
   }
 
   fun checkOtaUpdate() {
@@ -1528,21 +1556,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun installVerifiedOtaApk(context: Context) {
-    val path = _uiState.value.otaUpdateState.verifiedApkPath
-    val allowed = _uiState.value.otaUpdateState.verificationReport?.allowed == true
-    launchVerifiedApkInstaller(context, path, allowed)
+    val state = _uiState.value.otaUpdateState
+    val report = state.verificationReport
+    launchVerifiedApkInstaller(
+      context = context,
+      path = state.verifiedApkPath,
+      allowed = report?.allowed == true,
+      expectedFileSha256 = report?.candidateFileSha256,
+      expectedCertSha256 = report?.candidateCertSha256,
+    )
   }
 
   private fun launchVerifiedApkInstaller(
     context: Context,
     path: String?,
     allowed: Boolean,
+    expectedFileSha256: String?,
+    expectedCertSha256: String?,
   ) {
-    if (path.isNullOrBlank() || !allowed) {
+    if (path.isNullOrBlank() || !allowed || expectedFileSha256.isNullOrBlank()) {
       postMessage("Aucun APK vérifié disponible pour l'installation.")
       return
     }
-    AndroidApkInstaller.prepareInstallAction(context, File(path)).fold(
+    AndroidApkInstaller.prepareInstallAction(
+      context = context,
+      apkFile = File(path),
+      apkInspector = apkInspector,
+      expectedFileSha256 = expectedFileSha256,
+      expectedCertSha256 = expectedCertSha256,
+    ).fold(
       onSuccess = { action ->
         when (action) {
           is ApkInstallAction.NeedsUnknownSourcesPermission -> {

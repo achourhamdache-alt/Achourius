@@ -95,7 +95,7 @@ fun OtaUpdateCard(
 
       Text(
         text =
-          "Vérifie automatiquement le manifeste JSON signé (version, build, date, notes, URL HTTPS, SHA-256) publié par GitHub Actions, télécharge l'APK Release et contrôle la signature avant installation.",
+          "Vérifie la signature Ed25519 détachée (ota-manifest.json.sig) du manifeste JSON (version, build, date, notes, URL HTTPS, SHA-256, packageName, certificat), télécharge l'APK Release et re-vérifie la signature avant installation.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )

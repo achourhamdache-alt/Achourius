@@ -57,8 +57,65 @@ data class RemoteBuildConfig(
   }
 }
 
+interface TokenCipher {
+  fun encrypt(plainText: String): Pair<String, String>?
+
+  fun decrypt(ivB64: String, cipherB64: String): String?
+}
+
+object AndroidKeystoreTokenCipher : TokenCipher {
+  private const val KEYSTORE_ALIAS = "achourius_remote_github_pat_v1"
+  private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+  private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
+
+  override fun encrypt(plainText: String): Pair<String, String>? {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
+    return runCatching {
+      val key = getOrCreateKeystoreSecretKey() ?: return null
+      val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+      cipher.init(Cipher.ENCRYPT_MODE, key)
+      val cipherBytes = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
+      val ivB64 = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
+      val cipherB64 = Base64.encodeToString(cipherBytes, Base64.NO_WRAP)
+      ivB64 to cipherB64
+    }.getOrNull()
+  }
+
+  override fun decrypt(ivB64: String, cipherB64: String): String? {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
+    return runCatching {
+      val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+      val key = ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey ?: return null
+      val iv = Base64.decode(ivB64, Base64.NO_WRAP)
+      val cipherBytes = Base64.decode(cipherB64, Base64.NO_WRAP)
+      val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+      cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+      String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
+    }.getOrNull()
+  }
+
+  private fun getOrCreateKeystoreSecretKey(): SecretKey? {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
+    val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+    (ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey)?.let { return it }
+    val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+    val spec =
+      KeyGenParameterSpec.Builder(
+          KEYSTORE_ALIAS,
+          KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        )
+        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+        .setKeySize(256)
+        .build()
+    keyGenerator.init(spec)
+    return keyGenerator.generateKey()
+  }
+}
+
 class RemoteUpdateConfigStore(
   context: Context,
+  private val tokenCipher: TokenCipher = AndroidKeystoreTokenCipher,
 ) {
   private val prefs =
     context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -75,10 +132,7 @@ class RemoteUpdateConfigStore(
 
     private const val KEY_TOKEN_CIPHERTEXT = "github_pat_cipher_v1"
     private const val KEY_TOKEN_IV = "github_pat_iv_v1"
-    private const val KEY_TOKEN_FALLBACK = "github_pat_local_v1"
-    private const val KEYSTORE_ALIAS = "achourius_remote_github_pat_v1"
-    private const val ANDROID_KEYSTORE = "AndroidKeyStore"
-    private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
+    private const val LEGACY_KEY_TOKEN_FALLBACK = "github_pat_local_v1"
   }
 
   fun loadConfig(): RemoteBuildConfig {
@@ -112,50 +166,49 @@ class RemoteUpdateConfigStore(
 
   fun hasToken(): Boolean = !loadToken().isNullOrBlank()
 
-  fun saveToken(rawToken: String?) {
+  /**
+   * Encrypts and stores the GitHub PAT exclusively via [tokenCipher] (AndroidKeyStore in production).
+   * Fail-closed: never falls back to plaintext or reversible Base64 encoding.
+   * Returns `true` if persisted securely (or cleared), `false` if encryption failed.
+   */
+  fun saveToken(rawToken: String?): Boolean {
     val clean = rawToken?.trim().orEmpty()
     if (clean.isEmpty()) {
       clearToken()
-      return
+      return true
     }
 
-    val encrypted = encryptWithAndroidKeystore(clean)
-    if (encrypted != null) {
+    val encrypted = tokenCipher.encrypt(clean)
+    return if (encrypted != null) {
       val (ivB64, cipherB64) = encrypted
       prefs.edit()
         .putString(KEY_TOKEN_IV, ivB64)
         .putString(KEY_TOKEN_CIPHERTEXT, cipherB64)
-        .remove(KEY_TOKEN_FALLBACK)
+        .remove(LEGACY_KEY_TOKEN_FALLBACK)
         .apply()
+      true
     } else {
-      // Fallback for JVM/Robolectric test environments without Keystore hardware backing
-      val encoded = Base64.encodeToString(clean.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-      prefs.edit()
-        .putString(KEY_TOKEN_FALLBACK, encoded)
-        .remove(KEY_TOKEN_IV)
-        .remove(KEY_TOKEN_CIPHERTEXT)
-        .apply()
+      // Fail closed: do NOT persist token in plaintext or Base64; scrub any legacy fallback
+      clearToken()
+      false
     }
   }
 
   fun loadToken(): String? {
+    if (prefs.contains(LEGACY_KEY_TOKEN_FALLBACK)) {
+      prefs.edit().remove(LEGACY_KEY_TOKEN_FALLBACK).apply()
+    }
     val ivB64 = prefs.getString(KEY_TOKEN_IV, null)
     val cipherB64 = prefs.getString(KEY_TOKEN_CIPHERTEXT, null)
-    if (!ivB64.isNullOrBlank() && !cipherB64.isNullOrBlank()) {
-      val decrypted = decryptWithAndroidKeystore(ivB64, cipherB64)
-      if (!decrypted.isNullOrBlank()) return decrypted
-    }
-    val fallback = prefs.getString(KEY_TOKEN_FALLBACK, null) ?: return null
-    return runCatching {
-      String(Base64.decode(fallback, Base64.NO_WRAP), Charsets.UTF_8).takeIf { it.isNotBlank() }
-    }.getOrNull()
+    if (ivB64.isNullOrBlank() || cipherB64.isNullOrBlank()) return null
+    return tokenCipher.decrypt(ivB64, cipherB64)?.takeIf { it.isNotBlank() }
   }
 
   fun clearToken() {
     prefs.edit()
       .remove(KEY_TOKEN_IV)
       .remove(KEY_TOKEN_CIPHERTEXT)
-      .remove(KEY_TOKEN_FALLBACK)
+      .remove(LEGACY_KEY_TOKEN_FALLBACK)
       .apply()
   }
 
@@ -165,49 +218,5 @@ class RemoteUpdateConfigStore(
       token.length <= 8 -> "••••••••"
       else -> "${token.take(4)}••••••••${token.takeLast(4)}"
     }
-  }
-
-  private fun encryptWithAndroidKeystore(plainText: String): Pair<String, String>? {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
-    return runCatching {
-      val key = getOrCreateKeystoreSecretKey() ?: return null
-      val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
-      cipher.init(Cipher.ENCRYPT_MODE, key)
-      val cipherBytes = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
-      val ivB64 = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
-      val cipherB64 = Base64.encodeToString(cipherBytes, Base64.NO_WRAP)
-      ivB64 to cipherB64
-    }.getOrNull()
-  }
-
-  private fun decryptWithAndroidKeystore(ivB64: String, cipherB64: String): String? {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
-    return runCatching {
-      val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-      val key = ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey ?: return null
-      val iv = Base64.decode(ivB64, Base64.NO_WRAP)
-      val cipherBytes = Base64.decode(cipherB64, Base64.NO_WRAP)
-      val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
-      cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
-      String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
-    }.getOrNull()
-  }
-
-  private fun getOrCreateKeystoreSecretKey(): SecretKey? {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
-    val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-    (ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey)?.let { return it }
-    val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-    val spec =
-      KeyGenParameterSpec.Builder(
-          KEYSTORE_ALIAS,
-          KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-        )
-        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-        .setKeySize(256)
-        .build()
-    keyGenerator.init(spec)
-    return keyGenerator.generateKey()
   }
 }

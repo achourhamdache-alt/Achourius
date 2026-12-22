@@ -440,6 +440,7 @@ fun ProtectionSettingsScreen(
           border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
         ) {
           Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            val isDebugSigned = installedIdentity?.isDebugSigned == true
             Row(
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -447,17 +448,26 @@ fun ProtectionSettingsScreen(
               Icon(
                 Icons.Rounded.SystemSecurityUpdateGood,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
+                tint = if (isDebugSigned) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
               )
               Text(
-                text = "Sécurité des mises à jour & Signature Release",
+                text =
+                  if (isDebugSigned) {
+                    "Sécurité des mises à jour & Signature Debug"
+                  } else {
+                    "Sécurité des mises à jour & Signature Release"
+                  },
                 style = MaterialTheme.typography.titleMedium,
               )
             }
 
             Text(
               text =
-                "Chaque mise à jour APK doit provenir de la même clé Release, conserver le même identifiant (${context.packageName}) et progresser en versionCode. Toute signature différente est refusée sans jamais désinstaller l'application.",
+                if (isDebugSigned) {
+                  "Cette installation est signée avec un certificat Debug (CN=Android Debug). Pour recevoir les futures mises à jour OTA Release, une transition unique par sauvegarde/restauration sera nécessaire. Chaque APK doit conserver l'identifiant (${context.packageName}) et progresser en versionCode."
+                } else {
+                  "Chaque mise à jour APK doit provenir de la même clé Release, conserver le même identifiant (${context.packageName}) et progresser strictement en versionCode. Toute signature différente est refusée sans jamais désinstaller l'application."
+                },
               style = MaterialTheme.typography.bodyMedium,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -479,23 +489,37 @@ fun ProtectionSettingsScreen(
             ) {
               Column(modifier = Modifier.weight(1f)) {
                 Text(
-                  text = "Clé de signature Release verrouillée (SHA-256)",
+                  text =
+                    if (isDebugSigned) {
+                      "Certificat Debug actif (CN=Android Debug — SHA-256)"
+                    } else {
+                      "Clé de signature Release verrouillée (SHA-256)"
+                    },
                   style = MaterialTheme.typography.labelSmall,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
                   text = ApkUpdateVerifier.formatShortFingerprint(fullCertSha256),
                   style = MaterialTheme.typography.bodyMedium,
-                  color = MaterialTheme.colorScheme.primary,
+                  color = if (isDebugSigned) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
                 )
+                if (!installedIdentity?.signingCertSubjectDn.isNullOrBlank()) {
+                  Text(
+                    text = "Émetteur : ${installedIdentity.signingCertSubjectDn}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
               }
               if (!fullCertSha256.isNullOrBlank()) {
                 IconButton(
                   onClick = {
                     val cm =
                       context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    cm?.setPrimaryClip(ClipData.newPlainText("Clé Release SHA-256", fullCertSha256))
-                    onShowMessage("Empreinte SHA-256 de la signature copiée.")
+                    val clipLabel =
+                      if (isDebugSigned) "Empreinte Debug SHA-256" else "Clé Release SHA-256"
+                    cm?.setPrimaryClip(ClipData.newPlainText(clipLabel, fullCertSha256))
+                    onShowMessage("Empreinte SHA-256 du certificat copiée.")
                   }
                 ) {
                   Icon(Icons.Rounded.ContentCopy, contentDescription = "Copier la signature")
@@ -507,8 +531,8 @@ fun ProtectionSettingsScreen(
               value = expectedSha256Input,
               onValueChange = { expectedSha256Input = it },
               modifier = Modifier.fillMaxWidth().testTag("expected_apk_sha256_input"),
-              label = { Text("Empreinte SHA-256 attendue de l'APK (optionnel)") },
-              placeholder = { Text("64 caractères hexadécimaux pour contrôle strict") },
+              label = { Text("Empreinte SHA-256 attendue de l'APK (obligatoire)") },
+              placeholder = { Text("64 caractères hexadécimaux requis") },
               singleLine = true,
             )
 

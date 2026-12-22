@@ -80,7 +80,7 @@ class ApkUpdateSecurityTest {
   }
 
   @Test
-  fun `refuses unsigned apk and wrong package name`() {
+  fun `refuses unsigned apk wrong package name and missing expected sha256`() {
     val badApk =
       validCandidate().copy(
         packageName = "com.rogue.fakeapp",
@@ -90,6 +90,39 @@ class ApkUpdateSecurityTest {
     assertFalse(report.allowed)
     assertTrue(report.rejectionReasons.contains(UpdateRejectionReason.WRONG_PACKAGE_NAME))
     assertTrue(report.rejectionReasons.contains(UpdateRejectionReason.UNSIGNED_APK))
+    assertTrue(report.rejectionReasons.contains(UpdateRejectionReason.MISSING_EXPECTED_SHA256))
+  }
+
+  @Test
+  fun `refuses equal versionCode and mismatched release cert anchor`() {
+    val equalCode = validCandidate().copy(versionCode = installedIdentity().versionCode)
+    val equalReport =
+      ApkUpdateVerifier.verify(
+        installed = installedIdentity(),
+        candidate = equalCode,
+        expectedFileSha256 = validApkSha,
+      )
+    assertFalse(equalReport.allowed)
+    assertTrue(equalReport.rejectionReasons.contains(UpdateRejectionReason.VERSION_DOWNGRADE))
+
+    val anchorMismatchReport =
+      ApkUpdateVerifier.verify(
+        installed = installedIdentity(),
+        candidate = validCandidate(),
+        expectedFileSha256 = validApkSha,
+        expectedReleaseCertSha256 = rogueKeySha,
+      )
+    assertFalse(anchorMismatchReport.allowed)
+    assertTrue(anchorMismatchReport.rejectionReasons.contains(UpdateRejectionReason.SIGNATURE_MISMATCH))
+
+    val anchorMatchReport =
+      ApkUpdateVerifier.verify(
+        installed = installedIdentity(),
+        candidate = validCandidate(),
+        expectedFileSha256 = validApkSha,
+        expectedReleaseCertSha256 = releaseKeySha,
+      )
+    assertTrue(anchorMatchReport.allowed)
   }
 
   @Test

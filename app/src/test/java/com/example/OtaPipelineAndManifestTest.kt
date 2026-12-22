@@ -30,8 +30,10 @@ import com.example.data.update.OtaUpdateState
 import com.example.data.update.RemoteBuildConfig
 import com.example.data.update.RemoteBuildWorkflowTemplate
 import com.example.data.update.RemoteUpdateConfigStore
+import android.util.Base64
 import com.example.ui.components.OtaUpdateCard
 import com.example.ui.theme.AchouriusTheme
+import com.google.crypto.tink.subtle.Ed25519Sign
 import java.io.File
 import java.security.MessageDigest
 import kotlinx.coroutines.flow.first
@@ -123,7 +125,7 @@ class OtaPipelineAndManifestTest {
     MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
   @Test
-  fun `workflow template includes push trigger secret scrubbing monotonic versionCode ota manifest and release publish`() {
+  fun `workflow template includes push trigger 5-secret validation apksigner aapt2 ed25519 signature scrubbing and 4 release assets`() {
     val yaml = RemoteBuildWorkflowTemplate.workflowYaml
     assertTrue(yaml.contains("push:"))
     assertTrue(yaml.contains("workflow_dispatch:"))
@@ -132,9 +134,17 @@ class OtaPipelineAndManifestTest {
     assertTrue(yaml.contains("RELEASE_KEYSTORE_BASE64"))
     assertTrue(yaml.contains("STORE_PASSWORD"))
     assertTrue(yaml.contains("KEY_PASSWORD"))
+    assertTrue(yaml.contains("EXPECTED_RELEASE_CERT_SHA256"))
+    assertTrue(yaml.contains("OTA_MANIFEST_PRIVATE_KEY"))
+    assertTrue(yaml.contains("CN=Android Debug"))
+    assertTrue(yaml.contains("aapt2"))
+    assertTrue(yaml.contains("exc.code == 404"))
+    assertTrue(yaml.contains("openssl pkeyutl -sign -rawin"))
+    assertTrue(yaml.contains("openssl pkeyutl -verify -pubin -rawin"))
     assertTrue(yaml.contains("-PachouriusVersionCode="))
     assertTrue(yaml.contains("shred -u"))
     assertTrue(yaml.contains("ota-manifest.json"))
+    assertTrue(yaml.contains("ota-manifest.json.sig"))
     assertTrue(yaml.contains("gh release create"))
     assertFalse(yaml.contains("echo \"\$STORE_PASSWORD\""))
     assertFalse(yaml.contains("echo \"\$KEY_PASSWORD\""))
@@ -176,6 +186,12 @@ class OtaPipelineAndManifestTest {
     val rogueManifest = manifest.copy(expectedSigningCertSha256 = rogueCertSha)
     val roguePreflight = OtaManifestParser.evaluateCompatibility(installedIdentity(), rogueManifest)
     assertFalse(roguePreflight.isCompatible)
+
+    // Missing packageName or signingCertSha256 must fail parsing
+    val noPkg = JSONObject(json).apply { remove("packageName") }.toString()
+    assertTrue(OtaManifestParser.parse(noPkg).isFailure)
+    val noCert = JSONObject(json).apply { remove("signingCertSha256") }.toString()
+    assertTrue(OtaManifestParser.parse(noCert).isFailure)
   }
 
   @Test
@@ -211,6 +227,12 @@ class OtaPipelineAndManifestTest {
           .put("signingCertSha256", releaseCertSha)
           .toString()
 
+      val keyPair = Ed25519Sign.KeyPair.newKeyPair()
+      val signer = Ed25519Sign(keyPair.privateKey)
+      val pubKeyB64 = Base64.encodeToString(keyPair.publicKey, Base64.NO_WRAP)
+      val manifestRawBytes = manifestJson.toByteArray(Charsets.UTF_8)
+      val manifestSigB64 = Base64.encodeToString(signer.sign(manifestRawBytes), Base64.NO_WRAP)
+
       val interceptor = Interceptor { chain ->
         val req = chain.request()
         val urlStr = req.url.toString()
@@ -238,6 +260,14 @@ class OtaPipelineAndManifestTest {
                     )
                     .put(
                       JSONObject()
+                        .put("name", RemoteBuildWorkflowTemplate.OTA_MANIFEST_SIG_ASSET_NAME)
+                        .put(
+                          "browser_download_url",
+                          "https://github.test/achourius/repo/releases/download/v1.0.3-b4/ota-manifest.json.sig",
+                        )
+                    )
+                    .put(
+                      JSONObject()
                         .put("name", "achourius-v1.0.3-b4.apk")
                         .put(
                           "browser_download_url",
@@ -251,7 +281,12 @@ class OtaPipelineAndManifestTest {
           urlStr.endsWith("/ota-manifest.json") -> {
             code = 200
             contentType = "application/json"
-            body = manifestJson.toByteArray()
+            body = manifestRawBytes
+          }
+          urlStr.endsWith("/ota-manifest.json.sig") -> {
+            code = 200
+            contentType = "application/octet-stream"
+            body = manifestSigB64.toByteArray(Charsets.UTF_8)
           }
           urlStr.endsWith("/achourius-v1.0.3-b4.apk") -> {
             code = 200
@@ -309,6 +344,8 @@ class OtaPipelineAndManifestTest {
             GitHubOtaReleaseClient(
               httpClient = OkHttpClient.Builder().addInterceptor(interceptor).build(),
               apiBaseUrl = "https://api.github.test",
+              otaPublicKeyEncoded = { pubKeyB64 },
+              extraAllowedDownloadHosts = setOf("github.test"),
             ),
         )
 
@@ -328,6 +365,9 @@ class OtaPipelineAndManifestTest {
         AndroidApkInstaller.prepareInstallAction(
           context = context,
           apkFile = apkFile,
+          apkInspector = fakeInspector,
+          expectedFileSha256 = apkSha,
+          expectedCertSha256 = releaseCertSha,
           bypassPermissionCheckForTest = true,
         ).getOrThrow()
       assertTrue(installAction is ApkInstallAction.ReadyToLaunchInstaller)
@@ -363,6 +403,7 @@ class OtaPipelineAndManifestTest {
         sha256 = sha256Hex(expectedBytes),
         packageName = "com.aistudio.achourius.dlkwmz",
         minSdk = 24,
+        expectedSigningCertSha256 = releaseCertSha,
       )
 
     val interceptor = Interceptor { chain ->
@@ -393,6 +434,7 @@ class OtaPipelineAndManifestTest {
           GitHubOtaReleaseClient(
             httpClient = OkHttpClient.Builder().addInterceptor(interceptor).build(),
             apiBaseUrl = "https://api.github.test",
+            extraAllowedDownloadHosts = setOf("github.test"),
           ),
       )
 
@@ -402,6 +444,88 @@ class OtaPipelineAndManifestTest {
     assertTrue(result.statusMessage.contains("SHA-256", ignoreCase = true))
     assertEquals(1, database.downloadRecordDao().observeAllRecords().first().size)
   }
+
+  @Test
+  fun `ota client refuses missing signature tampered manifest and never leaks pat to custom host`() =
+    runTest {
+      val keyPair = Ed25519Sign.KeyPair.newKeyPair()
+      val signer = Ed25519Sign(keyPair.privateKey)
+      val pubKeyB64 = Base64.encodeToString(keyPair.publicKey, Base64.NO_WRAP)
+
+      val manifestJson =
+        JSONObject()
+          .put("version", "2.0.0")
+          .put("buildNumber", 10)
+          .put("releaseDate", "2026-12-20T00:00:00Z")
+          .put("releaseNotes", "Note")
+          .put("downloadUrl", "https://github.com/achourius/repo/releases/download/v2.0.0-b10/app.apk")
+          .put("sha256", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+          .put("packageName", "com.aistudio.achourius.dlkwmz")
+          .put("signingCertSha256", releaseCertSha)
+          .toString()
+      val rawBytes = manifestJson.toByteArray(Charsets.UTF_8)
+      val sigB64 = Base64.encodeToString(signer.sign(rawBytes), Base64.NO_WRAP)
+
+      var sawAuthHeaderOnCustomHost = false
+      var returnSig = true
+      var tamperManifest = false
+
+      val interceptor = Interceptor { chain ->
+        val req = chain.request()
+        if (req.url.host == "custom-ota.example.org" && req.header("Authorization") != null) {
+          sawAuthHeaderOnCustomHost = true
+        }
+        val (code, body) =
+          when {
+            req.url.encodedPath.endsWith(".sig") ->
+              if (returnSig) 200 to sigB64.toByteArray(Charsets.UTF_8) else 404 to ByteArray(0)
+            else ->
+              200 to (if (tamperManifest) manifestJson.replace("Note", "Tampered") else manifestJson).toByteArray(Charsets.UTF_8)
+          }
+        Response.Builder()
+          .request(req)
+          .protocol(Protocol.HTTP_1_1)
+          .code(code)
+          .message(if (code == 200) "OK" else "Not Found")
+          .body(body.toResponseBody("application/octet-stream".toMediaType()))
+          .build()
+      }
+
+      val client =
+        GitHubOtaReleaseClient(
+          httpClient = OkHttpClient.Builder().addInterceptor(interceptor).build(),
+          apiBaseUrl = "https://api.github.com",
+          otaPublicKeyEncoded = { pubKeyB64 },
+        )
+      val customConfig =
+        RemoteBuildConfig(otaManifestUrl = "https://custom-ota.example.org/ota-manifest.json")
+
+      // Valid signed fetch succeeds and NEVER sends PAT to custom host
+      val fetched = client.fetchLatestManifest(customConfig, "ghp_super_secret_token")
+      assertEquals("2.0.0", fetched.version)
+      assertFalse(sawAuthHeaderOnCustomHost)
+
+      // Missing detached signature fails closed
+      returnSig = false
+      val missingSigResult = runCatching { client.fetchLatestManifest(customConfig, null) }
+      assertTrue(missingSigResult.isFailure)
+
+      // Tampered manifest bytes fail closed
+      returnSig = true
+      tamperManifest = true
+      val tamperedResult = runCatching { client.fetchLatestManifest(customConfig, null) }
+      assertTrue(tamperedResult.isFailure)
+
+      // Unconfigured public key fails closed
+      val noKeyClient =
+        GitHubOtaReleaseClient(
+          httpClient = OkHttpClient.Builder().addInterceptor(interceptor).build(),
+          apiBaseUrl = "https://api.github.com",
+          otaPublicKeyEncoded = { "" },
+        )
+      tamperManifest = false
+      assertTrue(runCatching { noKeyClient.fetchLatestManifest(customConfig, null) }.isFailure)
+    }
 
   @Test
   fun `ota update card displays release manifest triggers check download and verified install`() {

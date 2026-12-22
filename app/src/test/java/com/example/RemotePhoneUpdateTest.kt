@@ -28,6 +28,7 @@ import com.example.data.update.RemoteUpdateConfigStore
 import com.example.data.update.RemoteUpdateOrchestrator
 import com.example.data.update.RemoteUpdateSessionState
 import com.example.data.update.RemoteUpdateStage
+import com.example.data.update.TokenCipher
 import com.example.ui.components.RemoteUpdateCard
 import com.example.ui.theme.AchouriusTheme
 import java.io.ByteArrayOutputStream
@@ -77,6 +78,15 @@ class RemotePhoneUpdateTest {
     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   private val rogueCertSha =
     "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+  private val testTokenCipher =
+    object : TokenCipher {
+      override fun encrypt(plainText: String): Pair<String, String> =
+        "test-iv" to plainText.reversed()
+
+      override fun decrypt(ivB64: String, cipherB64: String): String? =
+        if (ivB64 == "test-iv") cipherB64.reversed() else null
+    }
 
   @Before
   fun setUp() {
@@ -259,6 +269,16 @@ class RemotePhoneUpdateTest {
         inspector.inspectSourceZip(Uri.fromFile(downgradeZip), "downgrade.zip", installed).getOrThrow()
       assertFalse(downgraded.report.isCompatibleForRemoteBuild)
       assertTrue(downgraded.report.blockingReasons.size >= 3)
+      // Equal versionCode must be rejected (strictly increasing required)
+      val equalVersionZip = File(context.cacheDir, "equal_version.zip")
+      try {
+        writeSampleProjectZip(equalVersionZip, versionCode = 1, versionName = "1.0.0")
+        val equalReport =
+          inspector.inspectSourceZip(Uri.fromFile(equalVersionZip), "equal_version.zip", installed).getOrThrow()
+        assertFalse(equalReport.report.isCompatibleForRemoteBuild)
+      } finally {
+        equalVersionZip.delete()
+      }
     } finally {
       validZip.delete()
       apkMasqueradeZip.delete()
@@ -267,8 +287,8 @@ class RemotePhoneUpdateTest {
   }
 
   @Test
-  fun `remote update config store saves config and token safely`() {
-    val store = RemoteUpdateConfigStore(context)
+  fun `remote update config store saves config and token safely via cipher and fails closed without keystore`() {
+    val store = RemoteUpdateConfigStore(context, tokenCipher = testTokenCipher)
     val config =
       RemoteBuildConfig(
         owner = "achourius",
@@ -277,7 +297,7 @@ class RemotePhoneUpdateTest {
         buildType = RemoteBuildType.RELEASE,
       )
     store.saveConfig(config)
-    store.saveToken("github_pat_secret_12345678")
+    assertTrue(store.saveToken("github_pat_secret_12345678"))
 
     val loaded = store.loadConfig()
     assertEquals("achourius", loaded.owner)
@@ -289,6 +309,24 @@ class RemotePhoneUpdateTest {
     store.clearToken()
     assertFalse(store.hasToken())
     assertNull(store.loadToken())
+
+    // Fail-closed: when cipher returns null (simulating unavailable AndroidKeyStore), NO plaintext or Base64 fallback is persisted
+    val failingCipher =
+      object : TokenCipher {
+        override fun encrypt(plainText: String): Pair<String, String>? = null
+
+        override fun decrypt(ivB64: String, cipherB64: String): String? = null
+      }
+    val strictStore = RemoteUpdateConfigStore(context, tokenCipher = failingCipher)
+    val rawToken = "github_pat_must_never_be_plaintext"
+    assertFalse(strictStore.saveToken(rawToken))
+    assertFalse(strictStore.hasToken())
+    assertNull(strictStore.loadToken())
+
+    val prefs =
+      context.getSharedPreferences(RemoteUpdateConfigStore.PREFS_NAME, Context.MODE_PRIVATE)
+    assertFalse(prefs.contains("github_pat_local_v1"))
+    assertTrue(prefs.all.values.none { it.toString().contains(rawToken) })
   }
 
   @Test
@@ -488,6 +526,7 @@ class RemotePhoneUpdateTest {
             repository = repository,
             apkInspector = fakeApkInspector,
             gitHubClient = client,
+            configStore = RemoteUpdateConfigStore(context, tokenCipher = testTokenCipher),
           )
         val config =
           RemoteBuildConfig(
@@ -496,7 +535,7 @@ class RemotePhoneUpdateTest {
             branch = "achourius-auto-build",
             buildType = RemoteBuildType.RELEASE,
           )
-        orchestrator.saveConfig(config, "github_pat_valid_token")
+        assertTrue(orchestrator.saveConfig(config, "github_pat_valid_token"))
 
         val inspectState = orchestrator.inspectSelectedZip(Uri.fromFile(projectZip), "aistudio_update_v2.zip")
         assertEquals(RemoteUpdateStage.ZIP_READY, inspectState.stage)
@@ -513,17 +552,22 @@ class RemotePhoneUpdateTest {
         assertEquals(5, uploadedBlobCount) // gradlew reused (6 entries total minus 1 reused!)
         assertEquals(1, finalState.pushSummary?.reusedBlobCount)
         assertNotNull(finalState.verifiedApkPath)
-        assertTrue(File(finalState.verifiedApkPath!!).exists())
+        val verifiedApkFile = File(finalState.verifiedApkPath!!)
+        assertTrue(verifiedApkFile.exists())
         assertTrue(finalState.verificationReport?.allowed == true)
         assertTrue(observedStages.contains(RemoteUpdateStage.CREATING_BACKUP))
         assertTrue(observedStages.contains(RemoteUpdateStage.COMPILING_REMOTE))
         assertTrue(observedStages.contains(RemoteUpdateStage.VERIFYING_APK))
 
+        val expectedSha = sha256Hex(candidateApkBytes)
         // Verify installer prepares FileProvider intent for the verified APK and rejects ZIPs
         val installAction =
           AndroidApkInstaller.prepareInstallAction(
             context = context,
-            apkFile = File(finalState.verifiedApkPath!!),
+            apkFile = verifiedApkFile,
+            apkInspector = fakeApkInspector,
+            expectedFileSha256 = expectedSha,
+            expectedCertSha256 = trustedCertSha,
             bypassPermissionCheckForTest = true,
           ).getOrThrow()
         assertTrue(installAction is ApkInstallAction.ReadyToLaunchInstaller)
@@ -536,9 +580,25 @@ class RemotePhoneUpdateTest {
           AndroidApkInstaller.prepareInstallAction(
             context = context,
             apkFile = projectZip,
+            apkInspector = fakeApkInspector,
+            expectedFileSha256 = expectedSha,
             bypassPermissionCheckForTest = true,
           )
         assertTrue(zipInstallRefused.isFailure)
+
+        // Tampering the staged APK between verification and ACTION_VIEW MUST fail closed and delete it
+        verifiedApkFile.writeText("TAMPERED_AFTER_VERIFICATION")
+        val tamperedInstall =
+          AndroidApkInstaller.prepareInstallAction(
+            context = context,
+            apkFile = verifiedApkFile,
+            apkInspector = fakeApkInspector,
+            expectedFileSha256 = expectedSha,
+            expectedCertSha256 = trustedCertSha,
+            bypassPermissionCheckForTest = true,
+          )
+        assertTrue(tamperedInstall.isFailure)
+        assertFalse(verifiedApkFile.exists())
 
         // All existing records, playlists & vault snapshots survived completely intact
         assertEquals(1, database.downloadRecordDao().observeAllRecords().first().size)
@@ -700,9 +760,10 @@ class RemotePhoneUpdateTest {
                 apiBaseUrl = "https://api.github.test",
                 pollIntervalMs = 5L,
               ),
+            configStore = RemoteUpdateConfigStore(context, tokenCipher = testTokenCipher),
           )
         val config = RemoteBuildConfig(owner = "achourius", repo = "repo")
-        orchestrator.saveConfig(config, "ghp_test")
+        assertTrue(orchestrator.saveConfig(config, "ghp_test"))
 
         orchestrator.inspectSelectedZip(Uri.fromFile(projectZip), "aistudio_fail_case.zip")
 

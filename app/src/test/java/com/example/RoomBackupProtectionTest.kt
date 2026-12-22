@@ -390,4 +390,173 @@ class RoomBackupProtectionTest {
     assertEquals("https://www.threads.net/@user/post/3", r3.originalUrl)
     assertFalse(r3.failureMessage.isNullOrBlank())
   }
+
+  @Test
+  fun `restores nested folders and child playlists even when child appears before parent in JSON`() =
+    runTest {
+      val rootFolder =
+        PlaylistEntity(
+          id = 50L,
+          name = "Cinéma",
+          kind = com.example.model.CollectionKind.FOLDER.name,
+          parentFolderId = null,
+          updatedAt = 100L,
+        )
+      val subFolder =
+        PlaylistEntity(
+          id = 60L,
+          name = "Documentaires",
+          kind = com.example.model.CollectionKind.FOLDER.name,
+          parentFolderId = 50L,
+          updatedAt = 200L,
+        )
+      val childPlaylist =
+        PlaylistEntity(
+          id = 70L,
+          name = "À voir soir",
+          kind = com.example.model.CollectionKind.PLAYLIST.name,
+          parentFolderId = 60L,
+          updatedAt = 300L,
+        )
+      val record =
+        DownloadRecordEntity(
+          id = 99L,
+          originalUrl = "https://youtu.be/nested_doc",
+          platform = PlatformType.YOUTUBE.name,
+          title = "Documentaire Alpes",
+          status = DownloadStatus.COMPLETED.name,
+          createdAt = 1000L,
+          updatedAt = 1000L,
+        )
+      val item = PlaylistItemEntity(id = 12L, playlistId = 70L, recordId = 99L, position = 0)
+
+      // Intentionally child-first order (matches ORDER BY updatedAt DESC)
+      val json =
+        backupManager.serializeBackup(
+          records = listOf(record),
+          playlists = listOf(childPlaylist, subFolder, rootFolder),
+          playlistItems = listOf(item),
+        )
+      val parsed = backupManager.parseBackupVerified(json).getOrThrow()
+      val summary = repository.applyVerifiedBackup(parsed)
+      assertEquals(1, summary.importedCount)
+      assertEquals(3, summary.importedPlaylists)
+      assertEquals(1, summary.importedPlaylistItems)
+
+      val allPlaylists = db.playlistDao().getAllPlaylistsSnapshot().associateBy { it.name }
+      val restoredRoot = allPlaylists.getValue("Cinéma")
+      val restoredSub = allPlaylists.getValue("Documentaires")
+      val restoredChild = allPlaylists.getValue("À voir soir")
+
+      assertEquals(null, restoredRoot.parentFolderId)
+      assertEquals(restoredRoot.id, restoredSub.parentFolderId)
+      assertEquals(restoredSub.id, restoredChild.parentFolderId)
+
+      val linkedIds = db.playlistDao().observeRecordIdsForPlaylist(restoredChild.id).first()
+      assertEquals(1, linkedIds.size)
+      assertEquals("Documentaire Alpes", repository.getById(linkedIds.first())?.title)
+    }
+
+  @Test
+  fun `selective restore without parent clears dangling parentFolderId and preserves existing parent`() =
+    runTest {
+      // Pre-existing hierarchy in DB
+      val existingParentId =
+        db.playlistDao()
+          .insertPlaylist(
+            PlaylistEntity(
+              name = "Dossier Existant",
+              kind = com.example.model.CollectionKind.FOLDER.name,
+            )
+          )
+      val existingChildId =
+        db.playlistDao()
+          .insertPlaylist(
+            PlaylistEntity(
+              name = "Playlist Déjà Rangée",
+              kind = com.example.model.CollectionKind.PLAYLIST.name,
+              parentFolderId = existingParentId,
+            )
+          )
+
+      // Backup contains a new child whose parent 999 is missing AND an existing child with missing parent 888
+      val orphanNew =
+        PlaylistEntity(
+          id = 41L,
+          name = "Playlist Export Sélectif",
+          kind = com.example.model.CollectionKind.PLAYLIST.name,
+          parentFolderId = 999L,
+        )
+      val existingFromBackup =
+        PlaylistEntity(
+          id = 42L,
+          name = "playlist déjà rangée",
+          kind = com.example.model.CollectionKind.PLAYLIST.name,
+          parentFolderId = 888L,
+        )
+
+      val json =
+        backupManager.serializeBackup(
+          records = emptyList(),
+          playlists = listOf(orphanNew, existingFromBackup),
+        )
+      val parsed = backupManager.parseBackupVerified(json).getOrThrow()
+      repository.applyVerifiedBackup(parsed)
+
+      val byName = db.playlistDao().getAllPlaylistsSnapshot().associateBy { it.name }
+      assertEquals(null, byName.getValue("Playlist Export Sélectif").parentFolderId)
+      assertEquals(existingParentId, db.playlistDao().getPlaylistById(existingChildId)?.parentFolderId)
+    }
+
+  @Test
+  fun `restore rejects self-parenting non-folder parent and cycles`() = runTest {
+    val selfFolder =
+      PlaylistEntity(
+        id = 10L,
+        name = "Auto Parent",
+        kind = com.example.model.CollectionKind.FOLDER.name,
+        parentFolderId = 10L,
+      )
+    val notAFolder =
+      PlaylistEntity(
+        id = 20L,
+        name = "Simple Playlist",
+        kind = com.example.model.CollectionKind.PLAYLIST.name,
+      )
+    val childOfPlaylist =
+      PlaylistEntity(
+        id = 21L,
+        name = "Enfant Invalide",
+        kind = com.example.model.CollectionKind.PLAYLIST.name,
+        parentFolderId = 20L,
+      )
+    val cycleA =
+      PlaylistEntity(
+        id = 30L,
+        name = "Cycle A",
+        kind = com.example.model.CollectionKind.FOLDER.name,
+        parentFolderId = 31L,
+      )
+    val cycleB =
+      PlaylistEntity(
+        id = 31L,
+        name = "Cycle B",
+        kind = com.example.model.CollectionKind.FOLDER.name,
+        parentFolderId = 30L,
+      )
+
+    val json =
+      backupManager.serializeBackup(
+        records = emptyList(),
+        playlists = listOf(selfFolder, notAFolder, childOfPlaylist, cycleA, cycleB),
+      )
+    val parsed = backupManager.parseBackupVerified(json).getOrThrow()
+    repository.applyVerifiedBackup(parsed)
+
+    val byName = db.playlistDao().getAllPlaylistsSnapshot().associateBy { it.name }
+    assertEquals(null, byName.getValue("Auto Parent").parentFolderId)
+    assertEquals(null, byName.getValue("Enfant Invalide").parentFolderId)
+    assertEquals(null, byName.getValue("Cycle A").parentFolderId)
+    assertEquals(null, byName.getValue("Cycle B").parentFolderId)
+  }
 }

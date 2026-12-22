@@ -216,12 +216,12 @@ class ProjectZipCompatibilityInspector(
       checks.add(ZipCompatibilityCheck("Identifiant applicationId", true, "Conforme ($appId)"))
     }
 
-    // 3. Version code progression
-    val versionOk = versionCode != null && versionCode >= installed.versionCode
+    // 3. Version code progression (must strictly increase)
+    val versionOk = versionCode != null && versionCode > installed.versionCode
     if (!versionOk) {
       val reason =
         if (versionCode == null) "versionCode introuvable dans app/build.gradle.kts."
-        else "Rétrogradation refusée : ZIP versionCode $versionCode < installé ${installed.versionCode}."
+        else "Progression requise : ZIP versionCode $versionCode doit être strictement supérieur à la version installée (${installed.versionCode})."
       blockingReasons.add(reason)
       checks.add(ZipCompatibilityCheck("Version du projet", false, reason))
     } else {

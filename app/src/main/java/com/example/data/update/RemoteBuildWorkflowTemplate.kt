@@ -6,6 +6,7 @@ object RemoteBuildWorkflowTemplate {
   const val DEFAULT_BUILD_BRANCH = "achourius-auto-build"
   const val ARTIFACT_NAME = "achourius-apk-update"
   const val OTA_MANIFEST_ASSET_NAME = "ota-manifest.json"
+  const val OTA_MANIFEST_SIG_ASSET_NAME = "ota-manifest.json.sig"
 
   val workflowYaml: String =
     """
@@ -68,6 +69,89 @@ object RemoteBuildWorkflowTemplate {
           - name: Grant gradlew execution permission
             run: chmod +x ./gradlew || true
 
+          - name: Validate required Release secrets and derive Ed25519 public key
+            id: secrets_check
+            if: github.event.inputs.build_type != 'debug'
+            env:
+              RELEASE_KEYSTORE_BASE64: ${'$'}{{ secrets.RELEASE_KEYSTORE_BASE64 }}
+              STORE_PASSWORD: ${'$'}{{ secrets.STORE_PASSWORD }}
+              KEY_PASSWORD: ${'$'}{{ secrets.KEY_PASSWORD }}
+              EXPECTED_RELEASE_CERT_SHA256: ${'$'}{{ secrets.EXPECTED_RELEASE_CERT_SHA256 }}
+              OTA_MANIFEST_PRIVATE_KEY: ${'$'}{{ secrets.OTA_MANIFEST_PRIVATE_KEY }}
+            run: |
+              python3 - <<'PY'
+              import base64, os, re, subprocess, sys
+
+              required = [
+                  "RELEASE_KEYSTORE_BASE64",
+                  "STORE_PASSWORD",
+                  "KEY_PASSWORD",
+                  "EXPECTED_RELEASE_CERT_SHA256",
+                  "OTA_MANIFEST_PRIVATE_KEY",
+              ]
+              missing = [name for name in required if not os.environ.get(name, "").strip()]
+              if missing:
+                  print(f"::error::Secrets Release manquants : {', '.join(missing)}", file=sys.stderr)
+                  sys.exit(1)
+
+              expected_cert = re.sub(r'[:\s]', '', os.environ["EXPECTED_RELEASE_CERT_SHA256"]).lower()
+              if not re.fullmatch(r'[0-9a-f]{64}', expected_cert):
+                  print("::error::EXPECTED_RELEASE_CERT_SHA256 doit contenir exactement 64 caractères hexadécimaux.", file=sys.stderr)
+                  sys.exit(1)
+
+              runner_temp = os.environ["RUNNER_TEMP"]
+              raw_key_input = os.environ["OTA_MANIFEST_PRIVATE_KEY"].strip()
+              priv_pem_path = os.path.join(runner_temp, "ota-ed25519-priv.pem")
+              pub_pem_path = os.path.join(runner_temp, "ota-ed25519-pub.pem")
+              pub_der_path = os.path.join(runner_temp, "ota-ed25519-pub.der")
+
+              def write_pkcs8_pem_from_seed(seed_bytes):
+                  if len(seed_bytes) != 32:
+                      raise ValueError("La graine Ed25519 brute doit faire 32 octets.")
+                  pkcs8_prefix = bytes.fromhex("302e020100300506032b657004220420")
+                  der = pkcs8_prefix + seed_bytes
+                  b64 = base64.b64encode(der).decode("ascii")
+                  lines = [b64[i:i+64] for i in range(0, len(b64), 64)]
+                  pem = "-----BEGIN PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END PRIVATE KEY-----\n"
+                  with open(priv_pem_path, "w", encoding="ascii") as f:
+                      f.write(pem)
+
+              try:
+                  if "BEGIN PRIVATE KEY" in raw_key_input:
+                      with open(priv_pem_path, "w", encoding="ascii") as f:
+                          f.write(raw_key_input + "\n")
+                  else:
+                      decoded = base64.b64decode(raw_key_input, validate=True)
+                      if b"BEGIN PRIVATE KEY" in decoded:
+                          with open(priv_pem_path, "wb") as f:
+                              f.write(decoded)
+                      else:
+                          write_pkcs8_pem_from_seed(decoded)
+                  os.chmod(priv_pem_path, 0o600)
+
+                  subprocess.check_call(
+                      ["openssl", "pkey", "-in", priv_pem_path, "-pubout", "-out", pub_pem_path],
+                      stderr=subprocess.DEVNULL,
+                  )
+                  subprocess.check_call(
+                      ["openssl", "pkey", "-in", priv_pem_path, "-pubout", "-outform", "DER", "-out", pub_der_path],
+                      stderr=subprocess.DEVNULL,
+                  )
+                  with open(pub_der_path, "rb") as f:
+                      pub_der = f.read()
+                  # RFC 8410 SubjectPublicKeyInfo for Ed25519 is 44 bytes (12-byte header + 32-byte raw key)
+                  if len(pub_der) != 44 or not pub_der.startswith(bytes.fromhex("302a300506032b6570032100")):
+                      raise ValueError("La clé fournie dans OTA_MANIFEST_PRIVATE_KEY n'est pas une clé Ed25519 valide.")
+                  raw_pub_b64 = base64.b64encode(pub_der[-32:]).decode("ascii")
+              except Exception as exc:
+                  print(f"::error::OTA_MANIFEST_PRIVATE_KEY invalide : {exc}", file=sys.stderr)
+                  sys.exit(1)
+
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write(f"expected_cert_sha256={expected_cert}\n")
+                  out.write(f"ota_public_key_b64={raw_pub_b64}\n")
+              PY
+
           - name: Calculate monotonic versionCode, versionName and release notes
             id: version
             env:
@@ -75,7 +159,7 @@ object RemoteBuildWorkflowTemplate {
               CUSTOM_NOTES: ${'$'}{{ github.event.inputs.release_notes }}
             run: |
               python3 - <<'PY'
-              import datetime, json, os, re, subprocess, urllib.request, urllib.error
+              import datetime, json, os, re, subprocess, sys, urllib.request, urllib.error
 
               gradle_path = "app/build.gradle.kts"
               with open(gradle_path, "r", encoding="utf-8") as f:
@@ -97,45 +181,57 @@ object RemoteBuildWorkflowTemplate {
               latest_name = ""
               repo = os.environ.get("GITHUB_REPOSITORY", "")
               token = os.environ.get("GH_TOKEN", "")
-              if repo and token:
-                  url = f"https://api.github.com/repos/{repo}/releases/latest"
-                  req = urllib.request.Request(
-                      url,
-                      headers={
-                          "Authorization": f"Bearer {token}",
-                          "Accept": "application/vnd.github+json",
-                          "User-Agent": "achourius-ci-pipeline",
-                      },
-                  )
-                  try:
-                      with urllib.request.urlopen(req, timeout=15) as resp:
-                          rel = json.loads(resp.read().decode("utf-8"))
-                          tag = rel.get("tag_name", "")
-                          m_tag = re.search(r'(?:-b|\+b)(\d+)', tag)
-                          if m_tag:
-                              latest_code = int(m_tag.group(1))
-                          for asset in rel.get("assets", []):
-                              if asset.get("name") == "ota-manifest.json":
-                                  mreq = urllib.request.Request(
-                                      asset["url"],
-                                      headers={
-                                          "Authorization": f"Bearer {token}",
-                                          "Accept": "application/octet-stream",
-                                          "User-Agent": "achourius-ci-pipeline",
-                                      },
-                                  )
-                                  with urllib.request.urlopen(mreq, timeout=15) as mresp:
-                                      man = json.loads(mresp.read().decode("utf-8"))
-                                      latest_code = max(latest_code, int(man.get("buildNumber") or man.get("versionCode") or 0))
-                                      latest_name = str(man.get("version") or "")
-                                  break
-                  except urllib.error.HTTPError:
-                      pass
-                  except Exception:
-                      pass
+              if not repo or not token:
+                  print("::error::GITHUB_REPOSITORY ou GH_TOKEN manquant pour vérifier le dernier versionCode.", file=sys.stderr)
+                  sys.exit(1)
+
+              url = f"https://api.github.com/repos/{repo}/releases/latest"
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "User-Agent": "achourius-ci-pipeline",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      rel = json.loads(resp.read().decode("utf-8"))
+                      tag = rel.get("tag_name", "")
+                      m_tag = re.search(r'(?:-b|\+b)(\d+)', tag)
+                      if m_tag:
+                          latest_code = int(m_tag.group(1))
+                      for asset in rel.get("assets", []):
+                          if asset.get("name") == "ota-manifest.json":
+                              mreq = urllib.request.Request(
+                                  asset["url"],
+                                  headers={
+                                      "Authorization": f"Bearer {token}",
+                                      "Accept": "application/octet-stream",
+                                      "User-Agent": "achourius-ci-pipeline",
+                                  },
+                              )
+                              with urllib.request.urlopen(mreq, timeout=15) as mresp:
+                                  man = json.loads(mresp.read().decode("utf-8"))
+                                  latest_code = max(latest_code, int(man.get("buildNumber") or man.get("versionCode") or 0))
+                                  latest_name = str(man.get("version") or "")
+                              break
+              except urllib.error.HTTPError as exc:
+                  if exc.code == 404:
+                      # No previous published Release yet
+                      latest_code = 0
+                  else:
+                      print(f"::error::Erreur GitHub API HTTP {exc.code} lors de la lecture de la dernière Release.", file=sys.stderr)
+                      sys.exit(1)
+              except Exception as exc:
+                  print(f"::error::Impossible de lire le dernier versionCode publié : {exc}", file=sys.stderr)
+                  sys.exit(1)
 
               run_num = int(os.environ.get("GITHUB_RUN_NUMBER", "1"))
               next_code = max(base_code, latest_code + 1, run_num)
+              if next_code <= latest_code:
+                  print(f"::error::versionCode non croissant (next={next_code} <= latest={latest_code}).", file=sys.stderr)
+                  sys.exit(1)
 
               next_name = base_name
               if latest_name and next_name == latest_name:
@@ -176,6 +272,8 @@ object RemoteBuildWorkflowTemplate {
               ./gradlew :app:testDebugUnitTest :app:compileReleaseKotlin \
                 -PachouriusVersionCode=${'$'}{{ steps.version.outputs.version_code }} \
                 -PachouriusVersionName=${'$'}{{ steps.version.outputs.version_name }} \
+                -PachouriusOtaPublicKey="${'$'}{{ steps.secrets_check.outputs.ota_public_key_b64 }}" \
+                -PachouriusExpectedReleaseCertSha256="${'$'}{{ steps.secrets_check.outputs.expected_cert_sha256 }}" \
                 --no-daemon --console=plain
 
           - name: Build Signed Release APK
@@ -196,6 +294,8 @@ object RemoteBuildWorkflowTemplate {
               ./gradlew :app:assembleRelease \
                 -PachouriusVersionCode=${'$'}{{ steps.version.outputs.version_code }} \
                 -PachouriusVersionName=${'$'}{{ steps.version.outputs.version_name }} \
+                -PachouriusOtaPublicKey="${'$'}{{ steps.secrets_check.outputs.ota_public_key_b64 }}" \
+                -PachouriusExpectedReleaseCertSha256="${'$'}{{ steps.secrets_check.outputs.expected_cert_sha256 }}" \
                 --no-daemon --console=plain
 
           - name: Build Debug APK (explicit workflow_dispatch debug only)
@@ -206,15 +306,7 @@ object RemoteBuildWorkflowTemplate {
                 -PachouriusVersionName=${'$'}{{ steps.version.outputs.version_name }} \
                 --no-daemon --console=plain
 
-          - name: Scrub temporary keystore immediately
-            if: always()
-            run: |
-              KEYSTORE_FILE="${'$'}{RUNNER_TEMP}/achourius-release.jks"
-              if [ -f "${'$'}KEYSTORE_FILE" ]; then
-                shred -u "${'$'}KEYSTORE_FILE" 2>/dev/null || rm -f "${'$'}KEYSTORE_FILE"
-              fi
-
-          - name: Verify APK, compute SHA-256 and generate OTA JSON manifest
+          - name: Verify APK signature, aapt2 metadata, generate and sign OTA manifest
             id: package
             env:
               BUILD_TYPE_INPUT: ${'$'}{{ github.event.inputs.build_type }}
@@ -226,7 +318,9 @@ object RemoteBuildWorkflowTemplate {
               PKG_NAME: ${'$'}{{ steps.version.outputs.package_name }}
               MIN_SDK: ${'$'}{{ steps.version.outputs.min_sdk }}
               TARGET_SDK: ${'$'}{{ steps.version.outputs.target_sdk }}
+              EXPECTED_CERT_SHA256: ${'$'}{{ steps.secrets_check.outputs.expected_cert_sha256 }}
             run: |
+              set -euo pipefail
               mkdir -p dist-apk
               if [ "${'$'}BUILD_TYPE_INPUT" = "debug" ]; then
                 RAW_APK=${'$'}(find app/build/outputs/apk/debug -name '*.apk' | head -n 1)
@@ -245,17 +339,67 @@ object RemoteBuildWorkflowTemplate {
               printf '%s\n' "${'$'}APK_SHA256" > dist-apk/apk-sha256.txt
               printf '%s  %s\n' "${'$'}APK_SHA256" "${'$'}APK_NAME" > "dist-apk/${'$'}{APK_NAME}.sha256"
 
-              CERT_SHA256=""
-              APKSIGNER_BIN=${'$'}(find "${'$'}{ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
-              if [ -n "${'$'}APKSIGNER_BIN" ] && [ -x "${'$'}APKSIGNER_BIN" ]; then
-                SIGNER_OUT=${'$'}("${'$'}APKSIGNER_BIN" verify --print-certs "dist-apk/${'$'}{APK_NAME}")
-                CERT_SHA256=${'$'}(printf '%s\n' "${'$'}SIGNER_OUT" | grep -m 1 'SHA-256 digest:' | awk '{print ${'$'}NF}' | tr '[:upper:]' '[:lower:]' || true)
+              SDK_ROOT="${'$'}{ANDROID_HOME:-/usr/local/lib/android/sdk}"
+              APKSIGNER_BIN=${'$'}(find "${'$'}SDK_ROOT/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+              AAPT2_BIN=${'$'}(find "${'$'}SDK_ROOT/build-tools" -name aapt2 2>/dev/null | sort -V | tail -n 1 || true)
+
+              if [ -z "${'$'}APKSIGNER_BIN" ] || [ ! -x "${'$'}APKSIGNER_BIN" ]; then
+                echo "::error::apksigner introuvable dans Android SDK build-tools."
+                exit 1
+              fi
+              SIGNER_OUT=${'$'}("${'$'}APKSIGNER_BIN" verify --print-certs "dist-apk/${'$'}{APK_NAME}")
+              CERT_SHA256=${'$'}(printf '%s\n' "${'$'}SIGNER_OUT" | grep -m 1 'SHA-256 digest:' | awk '{print ${'$'}NF}' | tr -d ':' | tr '[:upper:]' '[:lower:]' || true)
+              CERT_DN=${'$'}(printf '%s\n' "${'$'}SIGNER_OUT" | grep -m 1 'certificate DN:' || true)
+
+              if [ "${'$'}{#CERT_SHA256}" -ne 64 ]; then
+                echo "::error::Empreinte de certificat APK introuvable ou invalide."
+                exit 1
               fi
 
-              export APK_SHA256
-              export CERT_SHA256
+              if [ "${'$'}BUILD_TYPE_INPUT" != "debug" ]; then
+                if printf '%s' "${'$'}CERT_DN" | grep -qi 'CN=Android Debug'; then
+                  echo "::error::APK Release refusé : signé avec un certificat Debug (CN=Android Debug)."
+                  exit 1
+                fi
+                EXPECTED_NORM=${'$'}(printf '%s' "${'$'}EXPECTED_CERT_SHA256" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')
+                if [ "${'$'}CERT_SHA256" != "${'$'}EXPECTED_NORM" ]; then
+                  echo "::error::Certificat APK (${'$'}CERT_SHA256) différent de EXPECTED_RELEASE_CERT_SHA256."
+                  exit 1
+                fi
+              fi
+
+              if [ -z "${'$'}AAPT2_BIN" ] || [ ! -x "${'$'}AAPT2_BIN" ]; then
+                echo "::error::aapt2 introuvable dans Android SDK build-tools."
+                exit 1
+              fi
+              BADGING=${'$'}("${'$'}AAPT2_BIN" dump badging "dist-apk/${'$'}{APK_NAME}")
+              export BADGING APK_SHA256 CERT_SHA256
               python3 - <<'PY'
-              import json, os
+              import json, os, re, sys
+
+              badging = os.environ["BADGING"]
+              pkg_m = re.search(r"package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'", badging)
+              min_m = re.search(r"sdkVersion:'(\d+)'", badging)
+              target_m = re.search(r"targetSdkVersion:'(\d+)'", badging)
+              if not pkg_m:
+                  print("::error::Métadonnées package introuvables via aapt2.", file=sys.stderr)
+                  sys.exit(1)
+
+              actual_pkg, actual_code, actual_name = pkg_m.group(1), pkg_m.group(2), pkg_m.group(3)
+              actual_min = min_m.group(1) if min_m else ""
+              actual_target = target_m.group(1) if target_m else ""
+
+              checks = [
+                  ("packageName", actual_pkg, os.environ["PKG_NAME"]),
+                  ("versionCode", actual_code, os.environ["VER_CODE"]),
+                  ("versionName", actual_name, os.environ["VER_NAME"]),
+                  ("minSdk", actual_min, os.environ["MIN_SDK"]),
+                  ("targetSdk", actual_target, os.environ["TARGET_SDK"]),
+              ]
+              for field, actual, expected in checks:
+                  if actual != expected:
+                      print(f"::error::Incohérence aapt2 sur {field} : APK='{actual}' != attendu='{expected}'.", file=sys.stderr)
+                      sys.exit(1)
 
               apk_name = os.environ["APK_NAME"]
               apk_path = os.path.join("dist-apk", apk_name)
@@ -272,21 +416,43 @@ object RemoteBuildWorkflowTemplate {
                   "releaseNotes": notes,
                   "downloadUrl": f"https://github.com/{repo}/releases/download/{tag}/{apk_name}",
                   "sha256": os.environ["APK_SHA256"].lower(),
-                  "packageName": os.environ["PKG_NAME"],
-                  "minSdk": int(os.environ["MIN_SDK"]),
-                  "targetSdk": int(os.environ["TARGET_SDK"]),
+                  "packageName": actual_pkg,
+                  "minSdk": int(actual_min),
+                  "targetSdk": int(actual_target),
                   "apkFileName": apk_name,
                   "apkSizeBytes": os.path.getsize(apk_path),
                   "tagName": tag,
+                  "signingCertSha256": os.environ["CERT_SHA256"].lower(),
               }
-              cert_sha = os.environ.get("CERT_SHA256", "").strip().lower()
-              if len(cert_sha) == 64:
-                  manifest["signingCertSha256"] = cert_sha
 
               with open("dist-apk/ota-manifest.json", "w", encoding="utf-8") as f:
                   json.dump(manifest, f, indent=2, ensure_ascii=False)
                   f.write("\n")
               PY
+
+              if [ "${'$'}BUILD_TYPE_INPUT" != "debug" ]; then
+                PRIV_PEM="${'$'}{RUNNER_TEMP}/ota-ed25519-priv.pem"
+                PUB_PEM="${'$'}{RUNNER_TEMP}/ota-ed25519-pub.pem"
+                SIG_BIN="${'$'}{RUNNER_TEMP}/ota-manifest.sig.bin"
+                openssl pkeyutl -sign -rawin -inkey "${'$'}PRIV_PEM" -in dist-apk/ota-manifest.json -out "${'$'}SIG_BIN"
+                openssl pkeyutl -verify -pubin -rawin -inkey "${'$'}PUB_PEM" -in dist-apk/ota-manifest.json -sigfile "${'$'}SIG_BIN"
+                base64 -w 0 "${'$'}SIG_BIN" > dist-apk/ota-manifest.json.sig
+                echo >> dist-apk/ota-manifest.json.sig
+              fi
+
+          - name: Scrub temporary private keys immediately
+            if: always()
+            run: |
+              for f in \
+                "${'$'}{RUNNER_TEMP}/achourius-release.jks" \
+                "${'$'}{RUNNER_TEMP}/ota-ed25519-priv.pem" \
+                "${'$'}{RUNNER_TEMP}/ota-ed25519-pub.pem" \
+                "${'$'}{RUNNER_TEMP}/ota-ed25519-pub.der" \
+                "${'$'}{RUNNER_TEMP}/ota-manifest.sig.bin"; do
+                if [ -f "${'$'}f" ]; then
+                  shred -u "${'$'}f" 2>/dev/null || rm -f "${'$'}f"
+                fi
+              done
 
           - name: Upload workflow artifact for mobile phone build client
             uses: actions/upload-artifact@v4
@@ -296,18 +462,32 @@ object RemoteBuildWorkflowTemplate {
                 dist-apk/achourius-update.apk
                 dist-apk/apk-sha256.txt
                 dist-apk/ota-manifest.json
+                dist-apk/ota-manifest.json.sig
               retention-days: 5
+              if-no-files-found: warn
 
-          - name: Publish GitHub Release with signed APK and OTA JSON manifest
+          - name: Publish GitHub Release with signed APK, OTA manifest and Ed25519 signature
             if: github.event.inputs.build_type != 'debug'
             env:
               GH_TOKEN: ${'$'}{{ secrets.GITHUB_TOKEN }}
             run: |
+              set -euo pipefail
               TAG="${'$'}{{ steps.version.outputs.release_tag }}"
               APK_NAME="${'$'}{{ steps.version.outputs.apk_filename }}"
+              for required_file in \
+                "dist-apk/${'$'}{APK_NAME}" \
+                "dist-apk/ota-manifest.json" \
+                "dist-apk/ota-manifest.json.sig" \
+                "dist-apk/${'$'}{APK_NAME}.sha256"; do
+                if [ ! -s "${'$'}required_file" ]; then
+                  echo "::error::Fichier de Release manquant ou vide : ${'$'}required_file"
+                  exit 1
+                fi
+              done
               gh release create "${'$'}TAG" \
                 "dist-apk/${'$'}{APK_NAME}" \
                 "dist-apk/ota-manifest.json" \
+                "dist-apk/ota-manifest.json.sig" \
                 "dist-apk/${'$'}{APK_NAME}.sha256" \
                 --title "Achourius Downloader ${'$'}{{ steps.version.outputs.version_name }} (build ${'$'}{{ steps.version.outputs.version_code }})" \
                 --notes-file release-notes.md \

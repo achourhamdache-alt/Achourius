@@ -860,19 +860,80 @@ class DownloadRepository(
       val pDao = playlistDao
       if (pDao != null) {
         val oldPlaylistIdToActualId = mutableMapOf<Long, Long>()
+        data class RestoredPlaylistEntry(
+          val source: PlaylistEntity,
+          val actualId: Long,
+          val wasInserted: Boolean,
+        )
+        val restoredEntries = mutableListOf<RestoredPlaylistEntry>()
+
+        // Pass 1: insert or match every collection/folder with parentFolderId = null for new rows
         for (pl in payload.playlists) {
           val cleanedName = pl.name.trim()
           if (cleanedName.isBlank()) continue
           val existing = pDao.findByNameIgnoreCase(cleanedName)
-          val actualPlaylistId =
-            if (existing != null) {
-              existing.id
-            } else {
-              importedPlaylists++
-              pDao.insertPlaylist(pl.copy(id = 0L, name = cleanedName))
-            }
+          val actualPlaylistId: Long
+          val wasInserted: Boolean
+          if (existing != null) {
+            actualPlaylistId = existing.id
+            wasInserted = false
+          } else {
+            importedPlaylists++
+            actualPlaylistId =
+              pDao.insertPlaylist(
+                pl.copy(
+                  id = 0L,
+                  name = cleanedName,
+                  parentFolderId = null,
+                )
+              )
+            wasInserted = true
+          }
           if (pl.id > 0L) {
             oldPlaylistIdToActualId[pl.id] = actualPlaylistId
+          }
+          restoredEntries.add(
+            RestoredPlaylistEntry(
+              source = pl,
+              actualId = actualPlaylistId,
+              wasInserted = wasInserted,
+            )
+          )
+        }
+
+        // Pass 2: remap parentFolderId safely using full ID map, FOLDER validation & cycle checks
+        val snapshotAfterPass1 = pDao.getAllPlaylistsSnapshot()
+        val kindById =
+          snapshotAfterPass1.associate {
+            it.id to com.example.model.CollectionKind.fromName(it.kind)
+          }
+        val currentParentById =
+          snapshotAfterPass1.associate { it.id to it.parentFolderId }.toMutableMap()
+
+        val desiredParentByChild = mutableMapOf<Long, Long>()
+        for (entry in restoredEntries) {
+          val sourceParentId = entry.source.parentFolderId ?: continue
+          val mappedParentId = oldPlaylistIdToActualId[sourceParentId] ?: continue
+          if (mappedParentId == entry.actualId) continue
+          if (kindById[mappedParentId] != com.example.model.CollectionKind.FOLDER) continue
+          if (!entry.wasInserted && currentParentById[entry.actualId] != null) continue
+          desiredParentByChild[entry.actualId] = mappedParentId
+        }
+
+        fun hasCycleWithCandidate(childId: Long, candidateParentId: Long): Boolean {
+          val visited = mutableSetOf(childId)
+          var cursor: Long? = candidateParentId
+          while (cursor != null) {
+            if (!visited.add(cursor)) return true
+            cursor = desiredParentByChild[cursor] ?: currentParentById[cursor]
+          }
+          return false
+        }
+
+        for ((childId, parentId) in desiredParentByChild) {
+          if (!hasCycleWithCandidate(childId, parentId)) {
+            pDao.movePlaylistToFolder(childId, parentId)
+            currentParentById[childId] = parentId
           }
         }
 

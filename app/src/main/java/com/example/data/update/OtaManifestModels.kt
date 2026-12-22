@@ -30,6 +30,27 @@ data class OtaPreflightCompatibility(
 object OtaManifestParser {
   private val sha256Regex = Regex("^[a-fA-F0-9]{64}$")
 
+  fun parseVerified(
+    rawManifestBytes: ByteArray,
+    detachedSignatureEncoded: String?,
+    publicKeyEncoded: String? = OtaSignatureVerifier.configuredPublicKey(),
+    resolvedAssetApiUrl: String? = null,
+  ): Result<OtaReleaseManifest> = runCatching {
+    when (
+      val sigResult =
+        OtaSignatureVerifier.verifyDetachedSignature(
+          rawManifestBytes = rawManifestBytes,
+          detachedSignatureEncoded = detachedSignatureEncoded,
+          publicKeyEncoded = publicKeyEncoded,
+        )
+    ) {
+      OtaSignatureVerificationResult.Valid -> Unit
+      is OtaSignatureVerificationResult.Invalid -> throw SecurityException(sigResult.reason)
+    }
+    val rawJson = rawManifestBytes.toString(Charsets.UTF_8)
+    parse(rawJson = rawJson, resolvedAssetApiUrl = resolvedAssetApiUrl).getOrThrow()
+  }
+
   fun parse(
     rawJson: String,
     resolvedAssetApiUrl: String? = null,
@@ -86,19 +107,21 @@ object OtaManifestParser {
       "Empreinte SHA-256 invalide ou absente dans le manifeste OTA."
     }
 
+    val packageName = obj.optString("packageName").trim()
+    require(packageName.isNotEmpty()) {
+      "Champ obligatoire manquant dans le manifeste OTA : packageName."
+    }
+
     val certSha =
       obj.optString("signingCertSha256")
         .ifBlank { obj.optString("certSha256") }
         .trim()
+        .replace(":", "")
         .lowercase()
-        .takeIf { it.isNotEmpty() }
-    if (certSha != null) {
-      require(sha256Regex.matches(certSha)) {
-        "Empreinte de certificat public signingCertSha256 invalide dans le manifeste OTA."
-      }
+    require(sha256Regex.matches(certSha)) {
+      "Empreinte de certificat public signingCertSha256 obligatoire et invalide dans le manifeste OTA."
     }
 
-    val packageName = obj.optString("packageName").trim().takeIf { it.isNotEmpty() }
     val minSdk = if (obj.has("minSdk")) obj.optInt("minSdk").takeIf { it > 0 } else null
     val targetSdk = if (obj.has("targetSdk")) obj.optInt("targetSdk").takeIf { it > 0 } else null
     val apkFileName = obj.optString("apkFileName").trim().takeIf { it.isNotEmpty() }
@@ -130,9 +153,9 @@ object OtaManifestParser {
   ): OtaPreflightCompatibility {
     val issues = mutableListOf<String>()
 
-    if (manifest.packageName != null && manifest.packageName != installed.packageName) {
+    if (manifest.packageName.isNullOrBlank() || manifest.packageName != installed.packageName) {
       issues.add(
-        "Identifiant incompatible : attendu « ${installed.packageName} », manifeste « ${manifest.packageName} »."
+        "Identifiant incompatible ou absent : attendu « ${installed.packageName} », manifeste « ${manifest.packageName ?: "absent"} »."
       )
     }
 
@@ -142,15 +165,18 @@ object OtaManifestParser {
       )
     }
 
-    if (manifest.expectedSigningCertSha256 != null) {
+    val expectedCert = manifest.expectedSigningCertSha256?.trim()?.lowercase()
+    if (expectedCert.isNullOrBlank() || !sha256Regex.matches(expectedCert)) {
+      issues.add("Certificat de signature attendu (signingCertSha256) absent ou invalide dans le manifeste OTA.")
+    } else {
       val trusted =
         buildSet {
           addAll(installed.signingCertSha256List.map { it.lowercase() })
           installed.pinnedKeySha256?.takeIf { it.isNotBlank() }?.let { add(it.lowercase()) }
         }
-      if (trusted.isNotEmpty() && manifest.expectedSigningCertSha256.lowercase() !in trusted) {
+      if (trusted.isNotEmpty() && expectedCert !in trusted) {
         issues.add(
-          "Clé de signature Release différente de celle installée sur cet appareil."
+          "Clé de signature du manifeste OTA différente de celle installée sur cet appareil."
         )
       }
     }

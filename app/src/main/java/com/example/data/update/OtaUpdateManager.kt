@@ -43,7 +43,7 @@ data class OtaUpdateState(
   val verifiedApkPath: String? = null,
   val preUpdateSnapshotCreated: Boolean = false,
   val statusMessage: String =
-    "Vérifiez les dernières GitHub Releases via le manifeste JSON OTA signé et haché SHA-256.",
+    "Vérifiez les dernières GitHub Releases via le manifeste JSON OTA signé Ed25519 et vérifié SHA-256.",
   val errorMessage: String? = null,
 )
 
@@ -264,14 +264,16 @@ class OtaUpdateManager(
             installed = installed,
             candidate = candidate,
             expectedFileSha256 = manifest.sha256,
+            requireExpectedSha256 = true,
           )
 
+        val expectedManifestCert = manifest.expectedSigningCertSha256?.trim()?.lowercase()
         val manifestCertOk =
-          manifest.expectedSigningCertSha256 == null ||
+          !expectedManifestCert.isNullOrBlank() &&
             candidate.signingCertSha256List.any {
               MessageDigest.isEqual(
                 it.lowercase().toByteArray(Charsets.UTF_8),
-                manifest.expectedSigningCertSha256.lowercase().toByteArray(Charsets.UTF_8),
+                expectedManifestCert.toByteArray(Charsets.UTF_8),
               )
             }
 
@@ -300,8 +302,8 @@ class OtaUpdateManager(
           return@withContext sigFail
         }
 
-        // Verify APK version matches manifest buildNumber >= installed
-        if (candidate.versionCode < manifest.buildNumber) {
+        // Strict equality with manifest buildNumber AND strictly greater than installed versionCode
+        if (candidate.versionCode != manifest.buildNumber || candidate.versionCode <= installed.versionCode) {
           runCatching { stagingApk.delete() }
           val versionMismatch =
             OtaUpdateState(
@@ -314,7 +316,7 @@ class OtaUpdateManager(
               verificationReport = report,
               statusMessage = "Incohérence de version dans l'APK téléchargé.",
               errorMessage =
-                "Build APK (${candidate.versionCode}) < build manifeste (${manifest.buildNumber}).",
+                "Build APK (${candidate.versionCode}) incompatible avec manifeste (${manifest.buildNumber}) / installé (${installed.versionCode}).",
             )
           onProgress(versionMismatch)
           return@withContext versionMismatch

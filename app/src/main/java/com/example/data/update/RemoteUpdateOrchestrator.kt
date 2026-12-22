@@ -71,10 +71,12 @@ class RemoteUpdateOrchestrator(
 
   fun maskedTokenHint(): String = configStore.maskedTokenHint()
 
-  fun saveConfig(config: RemoteBuildConfig, newTokenOrNull: String?) {
+  fun saveConfig(config: RemoteBuildConfig, newTokenOrNull: String?): Boolean {
     configStore.saveConfig(config)
-    if (!newTokenOrNull.isNullOrBlank()) {
+    return if (!newTokenOrNull.isNullOrBlank()) {
       configStore.saveToken(newTokenOrNull)
+    } else {
+      true
     }
   }
 
@@ -321,6 +323,7 @@ class RemoteUpdateOrchestrator(
             installed = installed,
             candidate = candidate,
             expectedFileSha256 = downloadedApk.expectedSha256,
+            requireExpectedSha256 = true,
           )
 
         if (!report.allowed) {

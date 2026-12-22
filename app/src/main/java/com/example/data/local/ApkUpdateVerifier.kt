@@ -6,8 +6,12 @@ import android.content.pm.PackageManager
 import android.content.pm.Signature
 import android.net.Uri
 import android.os.Build
+import com.example.BuildConfig
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.security.MessageDigest
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
 
 data class InstalledAppIdentity(
   val packageName: String,
@@ -16,6 +20,8 @@ data class InstalledAppIdentity(
   val androidSdkInt: Int,
   val signingCertSha256List: List<String>,
   val pinnedKeySha256: String?,
+  val isDebugSigned: Boolean = false,
+  val signingCertSubjectDn: String? = null,
 )
 
 data class CandidateApkMetadata(
@@ -53,6 +59,7 @@ enum class UpdateRejectionReason {
   INVALID_VERSION_NAME,
   INCOMPATIBLE_ANDROID_SDK,
   SHA256_MISMATCH,
+  MISSING_EXPECTED_SHA256,
 }
 
 data class ApkVerificationReport(
@@ -94,9 +101,11 @@ class AndroidApkArchiveInspector(
     val versionCode = extractLongVersionCode(pkgInfo)
     val versionName = pkgInfo.versionName.orEmpty().ifBlank { "1.0.0" }
     val certs = extractCertSha256List(pkgInfo)
+    val subjectDn = extractPrimarySubjectDn(pkgInfo)
+    val isDebug = isDebugSubjectDn(subjectDn)
     val pinned = vaultPrefs.getString(KEY_PINNED_CERT_SHA256, null)
 
-    // Pin the first observed trusted signing key fingerprint durably unless already pinned
+    // Pin the first observed signing key fingerprint durably unless already pinned
     if (pinned.isNullOrBlank() && certs.isNotEmpty()) {
       vaultPrefs.edit().putString(KEY_PINNED_CERT_SHA256, certs.first()).apply()
     }
@@ -108,6 +117,8 @@ class AndroidApkArchiveInspector(
       androidSdkInt = Build.VERSION.SDK_INT,
       signingCertSha256List = certs,
       pinnedKeySha256 = vaultPrefs.getString(KEY_PINNED_CERT_SHA256, certs.firstOrNull()),
+      isDebugSigned = isDebug,
+      signingCertSubjectDn = subjectDn,
     )
   }
 
@@ -216,6 +227,29 @@ class AndroidApkArchiveInspector(
       .orEmpty()
   }
 
+  private fun extractPrimarySubjectDn(info: PackageInfo): String? {
+    val rawSignatures: Array<Signature>? =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val signingInfo = info.signingInfo
+        signingInfo?.apkContentsSigners ?: signingInfo?.signingCertificateHistory
+      } else {
+        @Suppress("DEPRECATION")
+        info.signatures
+      }
+    val first = rawSignatures?.firstOrNull() ?: return null
+    return runCatching {
+      val cert =
+        CertificateFactory.getInstance("X.509")
+          .generateCertificate(ByteArrayInputStream(first.toByteArray())) as? X509Certificate
+      cert?.subjectX500Principal?.name
+    }.getOrNull()
+  }
+
+  private fun isDebugSubjectDn(dn: String?): Boolean {
+    if (dn.isNullOrBlank()) return false
+    return dn.contains("CN=Android Debug", ignoreCase = true)
+  }
+
   private fun computeFileSha256(file: File): String {
     val md = MessageDigest.getInstance("SHA-256")
     file.inputStream().use { input ->
@@ -242,6 +276,9 @@ object ApkUpdateVerifier {
     installed: InstalledAppIdentity,
     candidate: CandidateApkMetadata,
     expectedFileSha256: String? = null,
+    requireExpectedSha256: Boolean = true,
+    expectedReleaseCertSha256: String? =
+      BuildConfig.EXPECTED_RELEASE_CERT_SHA256.trim().takeIf { it.isNotBlank() },
   ): ApkVerificationReport {
     val checks = mutableListOf<UpdateCheckItem>()
     val rejections = mutableListOf<UpdateRejectionReason>()
@@ -259,13 +296,36 @@ object ApkUpdateVerifier {
       )
     )
 
-    // 2. Cryptographic signature check against installed key & pinned release fingerprint
+    // 2. Cryptographic signature check against installed key, pinned key & Release cert anchor
     val expectedKeys =
       buildSet {
         addAll(installed.signingCertSha256List.map { it.lowercase() })
         installed.pinnedKeySha256?.takeIf { it.isNotBlank() }?.let { add(it.lowercase()) }
       }
+    val anchoredReleaseCert =
+      expectedReleaseCertSha256?.trim()?.replace(":", "")?.lowercase()?.takeIf { it.isNotBlank() }
     val candidateKeys = candidate.signingCertSha256List.map { it.lowercase() }.toSet()
+
+    val sigMatchesInstalled =
+      candidateKeys.isNotEmpty() &&
+        expectedKeys.isNotEmpty() &&
+        candidateKeys.any { candidateKey ->
+          expectedKeys.any { trusted ->
+            MessageDigest.isEqual(
+              candidateKey.toByteArray(Charsets.UTF_8),
+              trusted.toByteArray(Charsets.UTF_8),
+            )
+          }
+        }
+    val sigMatchesAnchoredRelease =
+      anchoredReleaseCert == null ||
+        (sha256Regex.matches(anchoredReleaseCert) &&
+          candidateKeys.any { candidateKey ->
+            MessageDigest.isEqual(
+              candidateKey.toByteArray(Charsets.UTF_8),
+              anchoredReleaseCert.toByteArray(Charsets.UTF_8),
+            )
+          })
 
     val sigOk: Boolean
     val sigDetail: String
@@ -280,14 +340,13 @@ object ApkUpdateVerifier {
         rejections.add(UpdateRejectionReason.SIGNATURE_MISMATCH)
         sigDetail = "Refusé : impossible de confirmer la clé de signature installée."
       }
-      candidateKeys.none { candidateKey ->
-        expectedKeys.any { trusted ->
-          MessageDigest.isEqual(
-            candidateKey.toByteArray(Charsets.UTF_8),
-            trusted.toByteArray(Charsets.UTF_8),
-          )
-        }
-      } -> {
+      !sigMatchesAnchoredRelease -> {
+        sigOk = false
+        rejections.add(UpdateRejectionReason.SIGNATURE_MISMATCH)
+        sigDetail =
+          "Refusé : la signature de l'APK ne correspond pas au certificat Release attendu dans ce build."
+      }
+      !sigMatchesInstalled -> {
         sigOk = false
         rejections.add(UpdateRejectionReason.SIGNATURE_MISMATCH)
         val preview = candidateKeys.first().take(16)
@@ -296,13 +355,14 @@ object ApkUpdateVerifier {
       }
       else -> {
         sigOk = true
-        sigDetail = "Signature Release/certificat vérifiée (${candidateKeys.first().take(16)}…)"
+        val certKind = if (installed.isDebugSigned && anchoredReleaseCert == null) "Debug" else "certificat"
+        sigDetail = "Signature $certKind vérifiée (${candidateKeys.first().take(16)}…)"
       }
     }
     checks.add(UpdateCheckItem(UpdateCheckId.DIGITAL_SIGNATURE, sigOk, sigDetail))
 
-    // 3. Monotonic versionCode check (blocks downgrades)
-    val versionCodeOk = candidate.versionCode >= installed.versionCode && candidate.versionCode > 0L
+    // 3. Strictly increasing versionCode check (blocks downgrades AND same-version reinstalls)
+    val versionCodeOk = candidate.versionCode > installed.versionCode && candidate.versionCode > 0L
     if (!versionCodeOk) rejections.add(UpdateRejectionReason.VERSION_DOWNGRADE)
     val versionCodeDetail =
       when {
@@ -310,7 +370,7 @@ object ApkUpdateVerifier {
         candidate.versionCode < installed.versionCode ->
           "Refusé : rétrogradation interdite (${candidate.versionCode} < installé ${installed.versionCode})."
         candidate.versionCode == installed.versionCode ->
-          "Même version (${candidate.versionCode}) — aucune rétrogradation."
+          "Refusé : versionCode identique (${candidate.versionCode}) — une incrémentation stricte est obligatoire."
         else -> "Mise à niveau valide (${installed.versionCode} -> ${candidate.versionCode})."
       }
     checks.add(UpdateCheckItem(UpdateCheckId.VERSION_CODE, versionCodeOk, versionCodeDetail))
@@ -347,14 +407,20 @@ object ApkUpdateVerifier {
       )
     )
 
-    // 6. SHA-256 file integrity check
+    // 6. SHA-256 file integrity check (mandatory for OTA & remote build flows)
     val cleanedExpected = expectedFileSha256?.trim()?.takeIf { it.isNotBlank() }
     val shaOk: Boolean
     val shaDetail: String
     if (cleanedExpected == null) {
-      shaOk = sha256Regex.matches(candidate.fileSha256)
-      if (!shaOk) rejections.add(UpdateRejectionReason.SHA256_MISMATCH)
-      shaDetail = "SHA-256 calculé : ${candidate.fileSha256.take(20)}…"
+      if (requireExpectedSha256) {
+        shaOk = false
+        rejections.add(UpdateRejectionReason.MISSING_EXPECTED_SHA256)
+        shaDetail = "Refusé : l'empreinte SHA-256 de référence est obligatoire pour autoriser la mise à jour."
+      } else {
+        shaOk = sha256Regex.matches(candidate.fileSha256)
+        if (!shaOk) rejections.add(UpdateRejectionReason.SHA256_MISMATCH)
+        shaDetail = "SHA-256 calculé : ${candidate.fileSha256.take(20)}…"
+      }
     } else if (!sha256Regex.matches(cleanedExpected)) {
       shaOk = false
       rejections.add(UpdateRejectionReason.SHA256_MISMATCH)

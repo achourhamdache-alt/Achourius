@@ -193,13 +193,23 @@ class MaintenanceDiagnosticsEngine(
             ),
         )
 
-      // 5. Installed version & pinned Release key
+      // 5. Installed version & pinned signing certificate
       val installed = apkInspector.readInstalledIdentity().getOrNull()
       val certSha =
         installed?.pinnedKeySha256 ?: installed?.signingCertSha256List?.firstOrNull()
+      val isDebugSigned = installed?.isDebugSigned == true
       val installedVersionStatus =
-        if (installed != null && !certSha.isNullOrBlank()) MaintenanceStatus.OPERATIONAL
-        else MaintenanceStatus.WARNING
+        if (installed != null && !certSha.isNullOrBlank() && !isDebugSigned) {
+          MaintenanceStatus.OPERATIONAL
+        } else {
+          MaintenanceStatus.WARNING
+        }
+      val certLabel =
+        if (isDebugSigned) {
+          "Signature Debug active (CN=Android Debug) : ${ApkUpdateVerifier.formatShortFingerprint(certSha)}"
+        } else {
+          "Signature Release verrouillée : ${ApkUpdateVerifier.formatShortFingerprint(certSha)}"
+        }
       val installedVersionSection =
         DiagnosticSectionItem(
           id = "installed_version",
@@ -208,11 +218,14 @@ class MaintenanceDiagnosticsEngine(
           summary =
             "v${installed?.versionName ?: BuildConfig.VERSION_NAME} (build #${installed?.versionCode ?: BuildConfig.VERSION_CODE})",
           details =
-            listOf(
-              "Package : ${installed?.packageName ?: context.packageName}",
-              "Android SDK : API ${installed?.androidSdkInt ?: Build.VERSION.SDK_INT}",
-              "Signature Release verrouillée : ${ApkUpdateVerifier.formatShortFingerprint(certSha)}",
-            ),
+            buildList {
+              add("Package : ${installed?.packageName ?: context.packageName}")
+              add("Android SDK : API ${installed?.androidSdkInt ?: Build.VERSION.SDK_INT}")
+              add(certLabel)
+              if (isDebugSigned) {
+                add("Type : Build Debug (non compatible avec les futures mises à jour OTA Release sans réinstallation contrôlée).")
+              }
+            },
         )
 
       // 6. Latest available version (from OTA check)
