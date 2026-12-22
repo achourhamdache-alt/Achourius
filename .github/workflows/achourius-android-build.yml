@@ -368,7 +368,7 @@ jobs:
 
           badging = os.environ["BADGING"]
           pkg_m = re.search(r"package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'", badging)
-          min_m = re.search(r"sdkVersion:'(\d+)'", badging)
+          min_m = re.search(r"(?:minSdkVersion|sdkVersion):'(\d+)'", badging)
           target_m = re.search(r"targetSdkVersion:'(\d+)'", badging)
           if not pkg_m:
               print("::error::Métadonnées package introuvables via aapt2.", file=sys.stderr)
