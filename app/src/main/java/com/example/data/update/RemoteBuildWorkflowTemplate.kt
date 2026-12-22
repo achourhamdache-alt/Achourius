@@ -269,7 +269,8 @@ object RemoteBuildWorkflowTemplate {
 
           - name: Verify unit tests and Kotlin Release compilation
             run: |
-              ./gradlew :app:testDebugUnitTest :app:compileReleaseKotlin \
+              ./gradlew :app:testDebugUnitTest --no-daemon --console=plain
+              ./gradlew :app:compileReleaseKotlin \
                 -PachouriusVersionCode=${'$'}{{ steps.version.outputs.version_code }} \
                 -PachouriusVersionName=${'$'}{{ steps.version.outputs.version_name }} \
                 -PachouriusOtaPublicKey="${'$'}{{ steps.secrets_check.outputs.ota_public_key_b64 }}" \
